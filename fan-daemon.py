@@ -4,7 +4,7 @@
 Polityka (krzywa temperatura->minimum %) w userspace; mechanizm (ustawienie
 minimum na zywo przez SMM) w module jadra hp_smm_fan. Demon czyta temperature
 CPU, wylicza docelowe minimum z krzywej i zapisuje je do debugfs tylko gdy sie
-zmienia. Na wyjsciu oddaje AUTO.
+zmienia. AUTO tylko przy znanym wyniku poprzedniego zapisu.
 
 KRZYWA: plik /etc/hp-fan.conf (prosty, edytowalny). Format - linie "temp %":
     50 20
@@ -16,6 +16,9 @@ Jesli pliku nie ma, uzywana jest krzywa domyslna ponizej.
 Wymaga zaladowanego hp_smm_fan (/sys/kernel/debug/hp_smm_fan/set). Uruchom jako root.
 """
 import argparse
+import errno
+import json
+from pathlib import Path
 import glob
 import math
 import os
@@ -95,6 +98,43 @@ def write_set(value):
         os.close(fd)
 
 
+class FloorPolicy:
+    """Raise immediately. Require a sustained decrease before lowering."""
+    def __init__(self, step):
+        self.step = step
+        self.cool_since = None
+
+    def due(self, applied, want, now):
+        if applied is None or want > applied:
+            self.cool_since = None
+            return True
+        if applied - want < self.step:
+            self.cool_since = None
+            return False
+        if self.cool_since is None:
+            self.cool_since = now
+        if now - self.cool_since < 12:
+            return False
+        self.cool_since = None
+        return True
+
+
+def report_failure(temp, want, applied, exc, started):
+    record = dict(temperature=temp,
+                  requested=want, previous=applied, errno=exc.errno,
+                  write_ms=round((time.monotonic() - started) * 1000, 2))
+    if exc.errno == errno.ETIMEDOUT:
+        # Cached diagnostic counters only. No HWM or firmware access here.
+        try:
+            stats = dict(pair.split('=', 1) for pair in
+                         Path(SET).with_name('timing').read_text().split())
+            if int(stats['uncertain']) > 0:
+                record.update(observed_us=int(stats['last_us']), polls=int(stats['polls']))
+        except (OSError, KeyError, ValueError):
+            pass
+    print("hp-fan failure " + json.dumps(record), file=sys.stderr, flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--interval", type=float, default=3.0, help="okres petli [s]")
@@ -120,6 +160,8 @@ def main():
     if not tpath:
         sys.exit("brak coretemp")
 
+    policy = FloorPolicy(args.step)
+    temp = None
     applied = None
     try:
         cfg_mtime = os.stat(args.config).st_mtime_ns
@@ -165,11 +207,13 @@ def main():
             want = curve_percent(temp, curve)
             if stopping:
                 break
-            if applied is None or want > applied or applied - want >= args.step:
+            if policy.due(applied, want, time.monotonic()):
                 can_restore = False  # Until this write has a known result.
+                started = time.monotonic()
                 try:
                     write_set(want)
                 except OSError as exc:
+                    report_failure(temp, want, applied, exc, started)
                     print(f"Sterowanie zatrzymane po bledzie zapisu: {exc}", file=sys.stderr)
                     status = EXIT_REVIEW
                     break
@@ -184,9 +228,11 @@ def main():
                 time.sleep(min(remaining, 0.25))
     finally:
         if can_restore and (not args.once or stopping):
+            started = time.monotonic()
             try:
                 write_set("auto")
             except OSError as exc:
+                report_failure(temp, "auto", applied, exc, started)
                 print(f"Przywrocenie niepotwierdzone: {exc}", file=sys.stderr)
                 status = EXIT_REVIEW
     return status

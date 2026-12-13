@@ -5,23 +5,30 @@ The daemon reads the CPU package temperature and asks HP firmware to change the
 minimum fan speed. Firmware can raise the fan above that minimum. Your curve
 lives in `/etc/hp-fan.conf`.
 
-## ABI 2 update
+## Version 1.2 (ABI 2)
 
-- Rising temperatures can raise the minimum on the next sample, even by one
-  percentage point. The five-point default deadband applies to decreases.
-- If firmware times out, the driver leaves the pending request in place and
-  blocks additional control writes for that module instance. The daemon exits
-  on a control error. The service suppresses automatic restarts for exit 79.
-- On orderly shutdown after a successful minimum request the daemon requests
-  AUTO once. An acknowledgement means firmware cleared the request. The full
-  internal firmware state after restore is unknown.
+This experimental driver targets **HP 8755**, BIOS **S50 Ver. 01.04.20**
+and the matching DSDT. The DKMS package targets x86-64 Ubuntu
+`6.8.0-N-generic` kernels with **N >= 155**. Only 155 has been tested with 1.2.
 
-The matched ABI 2 driver and daemon were observed running on board **8755**,
-BIOS **S50 Ver. 01.04.20**, Ubuntu 24.04, kernel **6.8.0-147-generic**.
-The host reported an acknowledged minimum of **24%**. Measured RPM comes from
-the tachometer. Peak temperatures with this revision under load remain unknown.
+- The driver reserves the Super I/O ports and takes both ACPI mutexes before
+  accessing the controller. It submits each command once.
+- A cleared request normally counts as acknowledged within 30 ms. From 30 ms
+  to under 100 ms, a minimum request also needs evidence of the pending
+  command and a matching change in the CPU channel. Late AUTO remains ambiguous.
+- The daemon raises the minimum at the next sample. Before lowering it, the
+  requested minimum must stay at least five percentage points below the last
+  acknowledged request for 12 seconds. The default sample interval is 3 seconds.
+- On a control error the daemon logs local diagnostics and exits with status 79.
+  The service suppresses automatic restarts for this exit code. The module
+  blocks further commands when completion is uncertain.
 
-## DKMS migration for the kernel-specific ABI 2 bundle
+**Early hardware results.** On Ubuntu 24.04 with kernel `6.8.0-155-generic`,
+the 1.2 module recorded six submissions, zero late matches and zero uncertain
+outcomes. The longest observed interval was 1,368 µs. Long-term reliability,
+the cause of earlier timeouts and cooling under load remain unverified.
+
+## Earlier DKMS migration for the kernel-specific ABI 2 bundle
 
 The migration to **DKMS 1.1.1** was confirmed on the same board and BIOS with
 kernel **6.8.0-149-generic** on 2026-11-06. The status tool reported
@@ -33,23 +40,17 @@ installation and existing curve, stages the same ABI 2 code for 149, and enables
 DKMS builds for subsequent **6.8.0-N-generic kernels with N >= 149** on x86-64.
 It does not reload the running module or restart the fan service during staging.
 
-Use the [migration and recovery instructions](docs/DKMS-MIGRATION.md) for an
-existing kernel-specific bundle. If your status is already `DKMS_ABI2_ACTIVE`,
-no reinstall is needed. Packaging version 1.1.1 retains the same driver and daemon
-code as source release 1.1. Other kernel families and firmware changes require
-separate review.
+The [migration instructions](docs/DKMS-MIGRATION.md) apply only to that
+earlier 147-to-149 upgrade. The archived bundle installs 1.1.1. Keep its tools
+for recovery. This repository does not include a 1.2 upgrade for bundle-managed
+installations.
 
 ## Install from source on Ubuntu
 
-The ordinary source installer below is for installations without the
-kernel-specific bundle. It refuses bundle-managed installations. Use the
-[migration route](docs/DKMS-MIGRATION.md) to carry that bundle forward to 149.
-Keep the original bundle ZIP and migration package for their respective status
-and recovery tools; do not mix their rollback commands.
-
-For a source install or a source upgrade from DKMS 1.0, use the reviewed BIOS,
-board and DSDT. Install DKMS, build tools and headers for the kernel that will
-boot. If Secure Boot is enabled, your kernel must trust the DKMS signing key.
+Use the top-level installer only for ordinary source installations. It
+refuses bundle-managed systems and custom service overrides. Use the reviewed
+board, firmware and DSDT, and install headers for the running kernel. If Secure
+Boot is enabled, your kernel must trust the DKMS signing key.
 
 ```bash
 sudo apt install dkms build-essential linux-headers-$(uname -r)
@@ -58,20 +59,37 @@ cd hp-z2-mini-g5-fan-control
 sudo ./install.sh
 ```
 
-The installer stages DKMS **1.1** for the running kernel, checks which module is
+The installer stages DKMS **1.2** for the running kernel, checks which module is
 selected on disk, refreshes its initramfs when present, and enables `hp-fan.service`.
 It keeps the existing curve and earlier DKMS sources. Schedule a reboot into the
 staged kernel after the installer reports success. From the new boot, check:
 
 ```bash
+cat /sys/module/hp_smm_fan/version              # expected: 1.2
+sudo cat /sys/kernel/debug/hp_smm_fan/timing
 sudo cat /sys/kernel/debug/hp_smm_fan/control_abi  # expected: 2
 systemctl is-active hp-fan.service                # expected: active
 sudo cat /sys/kernel/debug/hp_smm_fan/min         # last acknowledged request
 ```
 
-A value of `-1` is the initial/AUTO cache. A value of `-2` means that firmware
-completion is unknown. In that case preserve the kernel and service logs before
-considering recovery. Unloading the module discards its in-memory fault latch.
+The `timing` file reports counters since module load. `submitted` counts
+commands, `late_matched` counts accepted late minimums and `uncertain` counts
+ambiguous outcomes. `last_us` and `max_us` measure elapsed time to the last
+doorbell observation for the latest and slowest commands. `polls` is the
+poll count for the latest command. Scheduling delays can affect these times.
+
+The `min` file holds the cached minimum request. Read the tachometer separately
+to check actual fan speed. A value of `-1` means initial state or acknowledged
+AUTO. **If `min=-2` or `uncertain>0`, stop issuing commands.** Preserve kernel
+and service logs. Do not retry AUTO, restart the service or reload the module
+to clear the fault. Unloading discards the fault latch without resolving the
+firmware state.
+
+## Offline regression tests
+
+With Python 3 and GCC installed, run `python3 -IB tests/check_offline.py`.
+The harness exercises the driver transaction code in memory and simulates
+daemon inputs. It does not load a kernel module or access the fan controller.
 
 ## The fan curve
 
@@ -124,8 +142,8 @@ echo auto | sudo tee /sys/kernel/debug/hp_smm_fan/set   # back to firmware AUTO
 
 ## How it works (short version)
 
-The module acquires the firmware's ACPI mutex (to serialize with
-`hp-wmi-sensors`), writes a small command buffer into the HP SMM command region,
+The module acquires the `SIOM` and `HHHM` ACPI mutexes,
+writes a small command buffer into the HP SMM command region,
 rings the hardware-monitor doorbell register, and pulses the Super-I/O event bit
 that raises the SMI. The SMM handler — which, unlike the OS, is allowed to lift
 the hardware-monitor write-lock — applies the requested fan minimum. The driver uses this transaction to request a fan minimum while Linux is running.

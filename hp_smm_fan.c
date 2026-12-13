@@ -5,12 +5,13 @@
  * 0xfc0 + zbocze Super I/O LDN8/F7.bit7).
  *
  * To jest TYLKO mechanizm. Polityke (krzywa temperatura->obroty) realizuje
- * demon w userspace, piszac procent do debugfs. Zapis idzie do HWM RAM przez
- * SMM (nie NVRAM), wiec mozna wolac czesto bez zuzycia flash.
+ * demon w userspace, piszac procent do debugfs. Nie ponawia transakcji
+ * o nieznanym wyniku.
  *
  * debugfs /sys/kernel/debug/hp_smm_fan/ (root):
  *   set   zapis "0".."100" -> ustaw minimum % na kanale CPU (0) na zywo
  *         zapis "auto"      -> wyslij zadanie przywrocenia
+ *   timing odczyt           -> statystyki potwierdzen od zaladowania
  *   rpm   odczyt            -> biezace obroty CPU Fan
  *   min   odczyt            -> cache polecenia (-1 = start/auto, -2 = wynik nieznany)
  *
@@ -18,6 +19,10 @@
  */
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <crypto/sha2.h>
+#include <linux/ktime.h>
+#include <linux/seq_file.h>
+#include <linux/mm.h>
 #include <linux/acpi.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
@@ -52,27 +57,46 @@
 #define HPSF_PAYLOAD_MAX 126
 
 #define AML_MUTEX	"\\_SB.WMIS.HHHM"
+#define SIO_MUTEX       "\\_SB.PCI0.LPCB.SIO1.SIOM"
+#define NORMAL_US       30000
+#define LIMIT_US        100000
+#define REG_MODE        0x358
+#define REG_MIN         0x3d8
+#define REG_MAX         0x3c8
 #define AML_TIMEOUT	1000
 
 /* Indicates timeout latching with the original one-write command interface. */
 static u32 control_abi = 2;
 
 static struct {
+	u64 submitted, late, uncertain;
+	s64 last_us, max_us;
+	unsigned int last_polls;
+} timing;
+
+static struct {
 	struct mutex lock;
-	acpi_handle aml;
-	struct resource *region;
+	acpi_handle aml, sio;
+	struct resource *region, *sio_region;
 	void __iomem *hpsf;
 	struct dentry *dir;
 	int cur_min;	/* chronione przez g.lock */
 } g;
 
+/* Same order as the supervised 8755 trial. Both locks have finite waits. */
 static int lock_hw(void)
 {
 	acpi_status st;
 
 	mutex_lock(&g.lock);
+	st = acpi_acquire_mutex(g.sio, NULL, AML_TIMEOUT);
+	if (ACPI_FAILURE(st)) {
+		mutex_unlock(&g.lock);
+		return -EBUSY;
+	}
 	st = acpi_acquire_mutex(g.aml, NULL, AML_TIMEOUT);
 	if (ACPI_FAILURE(st)) {
+		acpi_release_mutex(g.sio, NULL);
 		mutex_unlock(&g.lock);
 		return -EBUSY;
 	}
@@ -82,6 +106,7 @@ static int lock_hw(void)
 static void unlock_hw(void)
 {
 	acpi_release_mutex(g.aml, NULL);
+	acpi_release_mutex(g.sio, NULL);
 	mutex_unlock(&g.lock);
 }
 
@@ -164,31 +189,81 @@ static void sio_f7_write(u8 val)
 	local_irq_restore(f);
 }
 
-/* Jedna transakcja SMM. Wolac z trzymanym HHHM. */
+/* One submission. No retry, forced clear or payload reuse on uncertainty.
+ * Times are observations on the OS clock, not a deadline imposed on SMM.
+ */
 static int smm_cmd_locked(u8 op, u16 count, const u8 *payload, unsigned int plen)
 {
-	u8 f7;
-	unsigned int i;
+	u8 f7, doorbell, previous_raw = 0xff;
+	unsigned int i, polls = 0;
+	s64 elapsed, started;
+	bool saw_pending = false;
 
-	if (hwm_r(REG_DOORBELL) != 0x00)
+	if (op == OP_MIN)
+		previous_raw = hwm_r(REG_MIN);
+	if (hwm_r(REG_DOORBELL))
 		return -EBUSY;
+	f7 = sio_f7_read();
+	if (f7 & 0x80) {
+		pr_err("SIO trigger already high, command not submitted\n");
+		return -EBUSY;
+	}
 	writew(count, g.hpsf + HPSF_COUNT);
 	for (i = 0; i < HPSF_PAYLOAD_MAX; i++)
 		writeb(i < plen ? payload[i] : 0x00, g.hpsf + HPSF_PAYLOAD + i);
 	wmb();
 
+	started = ktime_get_ns();
+	timing.submitted++;
 	doorbell_w(op);
-	f7 = sio_f7_read();
 	sio_f7_write(f7 | 0x80);
 	udelay(50);
 	sio_f7_write(f7 & ~0x80);
 
-	for (i = 0; i < 60; i++) {
-		if (hwm_r(REG_DOORBELL) == 0x00)
-			return 0;
-		udelay(500);
+	for (;;) {
+		doorbell = hwm_r(REG_DOORBELL);
+		polls++;
+		elapsed = div_s64(ktime_get_ns() - started, 1000);
+		timing.last_us = elapsed;
+		timing.last_polls = polls;
+		if (elapsed > timing.max_us)
+			timing.max_us = elapsed;
+		if (doorbell && doorbell != op)
+			break;
+		if (elapsed >= LIMIT_US)
+			break;
+		if (!doorbell) {
+			if (elapsed < NORMAL_US) {
+				pr_debug("ack op=%#x value=%u elapsed_us=%lld polls=%u\n",
+					 op, payload[0], elapsed, polls);
+				return 0;
+			}
+			/* Late clear is ambiguous without corroborating CPU state.
+			 * Use only the tested scale and mode. AUTO has no such proof.
+			 */
+			if (op == OP_MIN && saw_pending && previous_raw <= 120 &&
+			    previous_raw != payload[0] * 120U / 100U &&
+			    (hwm_r(0x004) & 1) && hwm_r(REG_MODE) == 0x54 &&
+			    hwm_r(REG_MAX) == 120 &&
+			    hwm_r(REG_MIN) == payload[0] * 120U / 100U &&
+			    !hwm_r(REG_DOORBELL) && !(sio_f7_read() & 0x80) &&
+			    ktime_get_ns() - started < LIMIT_US * 1000LL) {
+				timing.late++;
+				pr_warn("late clear CPU matched value=%u prior=%d elapsed_us=%lld polls=%u\n",
+					payload[0], g.cur_min, elapsed, polls);
+				return 0;
+			}
+			break;
+		}
+		saw_pending = true;
+		if (elapsed < NORMAL_US)
+			usleep_range(400, 550);
+		else
+			usleep_range(1000, 1500);
 	}
-	/* Firmware may still own this request and the shared payload. */
+	timing.uncertain++;
+	pr_err("uncertain op=%#x value=%u prior=%d elapsed_us=%lld polls=%u doorbell=%#x f7_before=%#x pending_seen=%d\n",
+	       op, payload[0], g.cur_min, elapsed, polls, doorbell, f7, saw_pending);
 	return -ETIMEDOUT;
 }
 
@@ -268,27 +343,87 @@ static int min_get(void *data, u64 *val)
 }
 DEFINE_DEBUGFS_ATTRIBUTE(min_fops, min_get, NULL, "%lld\n");
 
+static int timing_show(struct seq_file *seq, void *unused)
+{
+	mutex_lock(&g.lock);
+	seq_printf(seq, "submitted=%llu late_matched=%llu uncertain=%llu last_us=%lld max_us=%lld polls=%u\n",
+		   timing.submitted, timing.late, timing.uncertain, timing.last_us,
+		   timing.max_us, timing.last_polls);
+	mutex_unlock(&g.lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(timing);
+
+static int qualify_dsdt(void)
+{
+	static const u8 expected[SHA256_DIGEST_SIZE] = {
+		0x88,0x06,0x7a,0x83,0xdc,0x0a,0x13,0xb1,0xb0,0x7d,0x4e,0x16,0xd1,0x7d,0xdf,0xb0,
+		0xf9,0x7e,0x2b,0x30,0x02,0x45,0x4e,0x8c,0xa9,0x98,0x5d,0xaf,0x4d,0x04,0x0e,0x97
+	};
+	static const u8 region[] = {0x5b,0x80,'H','P','S','F',0x00,0x0c,
+								0x00,0x90,0xef,0xc3,0x0c,0xb0,0,0,0};
+	struct acpi_table_header *table;
+	acpi_handle handle;
+	acpi_object_type type;
+	u8 digest[SHA256_DIGEST_SIZE], sum = 0;
+	unsigned int i;
+	int ret = -ENODEV;
+
+	if (ACPI_FAILURE(acpi_get_table(ACPI_SIG_DSDT, 0, &table)))
+		return -ENODEV;
+	if (table->length != 146334)
+		goto out;
+	for (i = 0; i < table->length; i++)
+		sum += ((u8 *)table)[i];
+	if (sum || memcmp((u8 *)table + 0x2d06, region, sizeof(region)))
+		goto out;
+	sha256((u8 *)table, table->length, digest);
+	if (!memcmp(digest, expected, sizeof(expected)))
+		ret = 0;
+out:
+	acpi_put_table(table);
+	if (ret)
+		return ret;
+	if (ACPI_FAILURE(acpi_get_handle(NULL, "\\HPSF", &handle)) ||
+		ACPI_FAILURE(acpi_get_type(handle, &type)) || type != ACPI_TYPE_REGION)
+		return -ENODEV;
+	if (region_intersects(HPSF_PHYS, HPSF_LEN, IORESOURCE_MEM,
+						  IORES_DESC_ACPI_NV_STORAGE) != REGION_INTERSECTS)
+		return -ENODEV;
+	return 0;
+}
+
 static int __init hp_smm_fan_init(void)
 {
-	const char *prod = dmi_get_system_info(DMI_PRODUCT_NAME);
-	acpi_object_type t;
-
-	if (!dmi_match(DMI_BOARD_NAME, "8755") || !prod || !strstr(prod, "Z2 Mini G5"))
+	acpi_object_type type;
+	int ret;
+	if (!dmi_match(DMI_SYS_VENDOR, "HP") || !dmi_match(DMI_BOARD_NAME, "8755") ||
+		!dmi_match(DMI_PRODUCT_NAME, "HP Z2 Mini G5 Workstation") ||
+		!dmi_match(DMI_BIOS_VERSION, "S50 Ver. 01.04.20"))
 		return -ENODEV;
+	ret = qualify_dsdt();
+	if (ret)
+		return ret;
 	if (ACPI_FAILURE(acpi_get_handle(NULL, AML_MUTEX, &g.aml)) ||
-	    ACPI_FAILURE(acpi_get_type(g.aml, &t)) || t != ACPI_TYPE_MUTEX)
+		ACPI_FAILURE(acpi_get_type(g.aml, &type)) || type != ACPI_TYPE_MUTEX ||
+		ACPI_FAILURE(acpi_get_handle(NULL, SIO_MUTEX, &g.sio)) ||
+		ACPI_FAILURE(acpi_get_type(g.sio, &type)) || type != ACPI_TYPE_MUTEX)
 		return -ENODEV;
-
 	mutex_init(&g.lock);
 	g.cur_min = MIN_AUTO;
 	g.region = request_region(HWM_BASE, HWM_LEN, KBUILD_MODNAME);
 	if (!g.region)
 		return -EBUSY;
+	g.sio_region = request_region(SIO_IDX, 2, KBUILD_MODNAME);
+	if (!g.sio_region) {
+		release_region(HWM_BASE, HWM_LEN);
+		return -EBUSY;
+	}
 	g.hpsf = acpi_os_map_memory(HPSF_PHYS, HPSF_LEN);
 	if (!g.hpsf) {
 		pr_err("nie zmapowano HPSF\n");
-		if (g.region)
-			release_region(HWM_BASE, HWM_LEN);
+		release_region(SIO_IDX, 2);
+		release_region(HWM_BASE, HWM_LEN);
 		return -ENOMEM;
 	}
 
@@ -297,16 +432,23 @@ static int __init hp_smm_fan_init(void)
 		int err = g.dir ? PTR_ERR(g.dir) : -ENOMEM;
 
 		acpi_os_unmap_memory(g.hpsf, HPSF_LEN);
+		release_region(SIO_IDX, 2);
 		release_region(HWM_BASE, HWM_LEN);
 		return err;
 	}
 	debugfs_create_u32("control_abi", 0400, g.dir, &control_abi);
-	debugfs_create_file("set", 0200, g.dir, NULL, &set_fops);
-	debugfs_create_file("rpm", 0444, g.dir, NULL, &rpm_fops);
-	debugfs_create_file("min", 0444, g.dir, NULL, &min_fops);
+	if (IS_ERR_OR_NULL(debugfs_create_file("min", 0444, g.dir, NULL, &min_fops)) ||
+	    IS_ERR_OR_NULL(debugfs_create_file("rpm", 0444, g.dir, NULL, &rpm_fops)) ||
+	    IS_ERR_OR_NULL(debugfs_create_file("timing", 0400, g.dir, NULL, &timing_fops)) ||
+	    IS_ERR_OR_NULL(debugfs_create_file("set", 0200, g.dir, NULL, &set_fops))) {
+		debugfs_remove_recursive(g.dir);
+		acpi_os_unmap_memory(g.hpsf, HPSF_LEN);
+		release_region(SIO_IDX, 2);
+		release_region(HWM_BASE, HWM_LEN);
+		return -ENOMEM;
+	}
 
-	pr_info("gotowe. echo 0..100 > /sys/kernel/debug/%s/set  (albo 'auto')\n",
-		KBUILD_MODNAME);
+	pr_info("1.2 ready, ABI 2, single submission, observation limit %u us\n", LIMIT_US);
 	return 0;
 }
 module_init(hp_smm_fan_init);
@@ -320,10 +462,13 @@ static void __exit hp_smm_fan_exit(void)
 		pr_err("unloading with unknown firmware state\n");
 	if (g.hpsf)
 		acpi_os_unmap_memory(g.hpsf, HPSF_LEN);
+	if (g.sio_region)
+		release_region(SIO_IDX, 2);
 	if (g.region)
 		release_region(HWM_BASE, HWM_LEN);
 }
 module_exit(hp_smm_fan_exit);
 
 MODULE_DESCRIPTION("HP Z2 Mini G5 - zywe sterowanie min obrotow CPU przez uchwyt SMM");
+MODULE_VERSION("1.2");
 MODULE_LICENSE("GPL");

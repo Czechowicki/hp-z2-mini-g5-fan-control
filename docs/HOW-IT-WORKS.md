@@ -74,32 +74,44 @@ first attempts wrote only the doorbell and got no acknowledgement.)
 
 ### Serialization
 
-`hp-wmi-sensors` and the firmware both touch the hardware monitor, so every
-transaction is wrapped in the firmware's own ACPI mutex `\_SB.WMIS.HHHM`
-(`acpi_acquire_mutex`), exactly as the WMI driver does, plus a module-level mutex
-and `local_irq_save` around the banked-I/O sequences.
+The driver reserves the HWM range and the Super I/O index/data ports at
+load time. For each transaction it takes the module lock, then the ACPI
+mutexes `\_SB.PCI0.LPCB.SIO1.SIOM` and `\_SB.WMIS.HHHM`, in that order.
+It releases them in reverse order. A failed acquisition returns `EBUSY`
+before submission. Local interrupts are disabled only for the short I/O
+sequences. These locks coordinate cooperating callers. They cannot guarantee
+exclusive access against firmware.
 
 ## The transaction
 
-With the mutex held:
-
-1. Verify the doorbell reads `0x00` (handler idle).
+1. For a minimum request, sample the CPU channel's raw minimum. Require an
+   idle doorbell and a low trigger bit before writing the shared buffer.
 2. Write the byte count at `HPSF+0x26` and the payload at `HPSF+0x28`.
-3. Write the op code to doorbell `0xfc0`.
-4. Pulse Super-I/O `LDN8/0xf7` bit 7: set, `udelay(50)`, clear.
-5. Poll the doorbell for up to ~30 ms; when it returns to `0x00` the command is
-   acknowledged.
-
-To raise the floor to 60%: op `0x09`, payload `[60]`. To hand control back to the
-firmware: op `0x0a`, payload `[1]`.
+3. Start the monotonic timer and write the operation code to doorbell `0xfc0`.
+4. Pulse Super I/O `LDN8/0xf7` bit 7 high for a nominal 50 µs, then clear it.
+5. Poll for completion without resubmitting the command. The waiting thread
+   sleeps between polls.
 
 ## Acknowledgement and timeout
 
-The runtime request targets the hardware monitor's RAM. On normal unload
-after an acknowledged minimum, the module requests restore. If firmware leaves
-the doorbell pending past the polling limit, the driver returns `ETIMEDOUT`,
-publishes `min=-2` and blocks further commands. The tachometer provides a
-separate observation of the fan response.
+A clear observed before 30 ms acknowledges the command. A different nonzero
+operation code makes the outcome uncertain immediately. From 30 ms to under
+100 ms the driver accepts a clear only for a minimum request if all of the
+following checks pass.
+
+- The driver saw the submitted operation pending before the clear.
+- The CPU channel is enabled, mode is `0x54`, and scale is 120.
+- The prior raw minimum was in range and differs from the expected value.
+  Readback must equal `floor(percent * 120 / 100)`.
+- The doorbell is still clear, the trigger is low and the final check finishes
+  before 100 ms.
+
+The observation window cannot force SMM to return or bound Linux scheduling
+latency. An uncertain outcome, including late AUTO, returns `ETIMEDOUT`,
+sets `min=-2` and blocks further writes for this module instance. The module
+does not clear a pending request or send AUTO on unload in that state.
+After an acknowledged minimum, an orderly shutdown requests AUTO.
+Acknowledgement alone cannot establish full restoration or actual RPM.
 
 ## Verifying on your own machine
 
@@ -117,6 +129,6 @@ All of them carry the same DMI guard and refuse to load on other boards.
 
 - Addresses here (`0xC3EF9000`, `0xfc0`, `0x504`, the `0xf7` bit, the mutex path)
   are specific to board 8755 / BIOS S50. On another board or a very different BIOS
-  the DSDT names and the SMM region address can differ. The module checks board and product at load.
-  The source installer also checks the specific BIOS version and DSDT digest.
+  the DSDT names and the SMM region address can differ. The 1.2 module and installer check
+  the product, board, BIOS version and DSDT digest.
 - This is unofficial and unsupported by HP. Use at your own risk.
