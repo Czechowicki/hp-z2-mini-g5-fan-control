@@ -5,28 +5,32 @@ The daemon reads the CPU package temperature and asks HP firmware to change the
 minimum fan speed. Firmware can raise the fan above that minimum. Your curve
 lives in `/etc/hp-fan.conf`.
 
-## Version 1.2 (ABI 2)
+## Version 1.3 (ABI 2)
 
 This experimental driver targets **HP 8755**, BIOS **S50 Ver. 01.04.20**
 and the matching DSDT. The DKMS package targets x86-64 Ubuntu
-`6.8.0-N-generic` kernels with **N >= 155**. Only 155 has been tested with 1.2.
+`6.8.0-N-generic` kernels with **N >= 155**. Only 155 has been tested with 1.3.
 
 - The driver reserves the Super I/O ports and takes both ACPI mutexes before
   accessing the controller. It submits each command once.
-- A cleared request normally counts as acknowledged within 30 ms. From 30 ms
+- A clear before 30 ms acknowledges the command. From 30 ms
   to under 100 ms, a minimum request also needs evidence of the pending
   command and a matching change in the CPU channel. Late AUTO remains ambiguous.
-- The daemon raises the minimum at the next sample. Before lowering it, the
-  requested minimum must stay at least five percentage points below the last
-  acknowledged request for 12 seconds. The default sample interval is 3 seconds.
+- If the submitted command is still visible at the 100 ms timeout, the
+  driver schedules observations at 250 ms, 1 s and 5 s after submission.
+  It never retries the command or unlocks writes based on these samples.
+- The daemon filters brief one-point increases at low temperatures. Larger
+  increases apply on the next sample. See [the fan curve](#the-fan-curve).
 - On a control error the daemon logs local diagnostics and exits with status 79.
   The service suppresses automatic restarts for this exit code. The module
   blocks further commands when completion is uncertain.
 
-**Early hardware results.** On Ubuntu 24.04 with kernel `6.8.0-155-generic`,
-the 1.2 module recorded six submissions, zero late matches and zero uncertain
-outcomes. The longest observed interval was 1,368 µs. Long-term reliability,
-the cause of earlier timeouts and cooling under load remain unverified.
+**Hardware status.** Version 1.2 experienced a timeout with the submitted
+command still visible after 100 ms. Version 1.3 adds diagnostics for that case.
+On Ubuntu 24.04 with kernel `6.8.0-155-generic`, the first five submissions
+after boot showed no late matches or uncertain outcomes. The longest observed
+interval was 1,374 µs. The new timeout path has only been exercised offline.
+The cause of earlier timeouts and long-term stability remain open questions.
 
 ## Earlier DKMS migration for the kernel-specific ABI 2 bundle
 
@@ -42,7 +46,7 @@ It does not reload the running module or restart the fan service during staging.
 
 The [migration instructions](docs/DKMS-MIGRATION.md) apply only to that
 earlier 147-to-149 upgrade. The archived bundle installs 1.1.1. Keep its tools
-for recovery. This repository does not include a 1.2 upgrade for bundle-managed
+for recovery. This repository does not include a 1.3 upgrade for bundle-managed
 installations.
 
 ## Install from source on Ubuntu
@@ -59,14 +63,15 @@ cd hp-z2-mini-g5-fan-control
 sudo ./install.sh
 ```
 
-The installer stages DKMS **1.2** for the running kernel, checks which module is
+The installer stages DKMS **1.3** for the running kernel, checks which module is
 selected on disk, refreshes its initramfs when present, and enables `hp-fan.service`.
 It keeps the existing curve and earlier DKMS sources. Schedule a reboot into the
 staged kernel after the installer reports success. From the new boot, check:
 
 ```bash
-cat /sys/module/hp_smm_fan/version              # expected: 1.2
+cat /sys/module/hp_smm_fan/version              # expected: 1.3
 sudo cat /sys/kernel/debug/hp_smm_fan/timing
+sudo cat /sys/kernel/debug/hp_smm_fan/postmortem  # expected: no_fault
 sudo cat /sys/kernel/debug/hp_smm_fan/control_abi  # expected: 2
 systemctl is-active hp-fan.service                # expected: active
 sudo cat /sys/kernel/debug/hp_smm_fan/min         # last acknowledged request
@@ -84,6 +89,17 @@ AUTO. **If `min=-2` or `uncertain>0`, stop issuing commands.** Preserve kernel
 and service logs. Do not retry AUTO, restart the service or reload the module
 to clear the fault. Unloading discards the fault latch without resolving the
 firmware state.
+
+If a timeout occurs and conditions permit, wait at least six seconds and
+collect the cached samples and kernel log before shutting down.
+
+```bash
+sudo cat /sys/kernel/debug/hp_smm_fan/postmortem
+sudo journalctl -k -b --no-pager --grep='hp_smm_fan'
+```
+
+Reading `postmortem` only returns cached data. A later clear does not prove
+that firmware applied the request. See [how to interpret the samples](docs/HOW-IT-WORKS.md#after-a-timeout).
 
 ## Offline regression tests
 
@@ -112,8 +128,15 @@ Between points the daemon interpolates linearly. Values below the first
 temperature use the first percentage; above the last, the last. Add as many
 points as you like (minimum two, `0<=temp<=120`, `0<=percent<=100`).
 Temperatures must be distinct. The minimum must stay level or increase with
-temperature. A malformed line invalidates the whole curve. Higher requests
-apply at the next sample. The `--step` deadband applies to decreases.
+temperature. A malformed line invalidates the whole curve.
+
+The default sample interval is three seconds. The daemon applies the first
+minimum immediately. A one-point increase to **30% or less** must persist for
+six seconds while the CPU is **below 55°C**. For example, a brief change from
+25% to 26% at 51°C can pass without a write. A request for 27% from 25%, or
+any increase at 55°C or above, applies at the next sample. A decrease must
+meet the `--step` threshold (five points by default) for 12 seconds.
+Loading a new valid curve resets both timers.
 
 To stop curve control on an ordinary source installation: `sudo systemctl disable --now hp-fan`
 then `sudo modprobe -r hp_smm_fan` on a normal shutdown. An ambiguous command

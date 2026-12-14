@@ -20,7 +20,7 @@ done
 # Reject excluded kernels before writing to /usr/src.
 [ "$(uname -m)" = x86_64 ] &&
 printf '%s\n' "$kernel" | grep -Eq '^6[.]8[.]0-(15[5-9]|1[6-9][0-9]|[2-9][0-9][0-9]|[1-9][0-9]{3,})-generic$' ||
-    fail "DKMS 1.2 requires x86_64 and 6.8.0-N-generic with N >= 155."
+    fail "DKMS $version requires x86_64 and 6.8.0-N-generic with N >= 155."
 [ "$(cat /sys/class/dmi/id/sys_vendor)" = HP ] &&
 [ "$(cat /sys/class/dmi/id/product_name)" = 'HP Z2 Mini G5 Workstation' ] &&
 [ "$(cat /sys/class/dmi/id/board_name)" = 8755 ] &&
@@ -71,4 +71,4 @@ fi
 [ -e /etc/modules-load.d/hp_smm_fan.conf ] || printf '%s\n' "$name" > /etc/modules-load.d/hp_smm_fan.conf
 systemctl daemon-reload
 systemctl enable hp-fan.service
-echo "Staged for $kernel. Reboot when convenient, then check module version, timing and hp-fan.service."
+echo "Staged for $kernel. Reboot when convenient, then check module version, timing, postmortem and hp-fan.service."

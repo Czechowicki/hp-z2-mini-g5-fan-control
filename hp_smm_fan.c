@@ -11,6 +11,7 @@
  * debugfs /sys/kernel/debug/hp_smm_fan/ (root):
  *   set   zapis "0".."100" -> ustaw minimum % na kanale CPU (0) na zywo
  *         zapis "auto"      -> wyslij zadanie przywrocenia
+ *   postmortem odczyt       -> zapisane probki po niepewnym wyniku
  *   timing odczyt           -> statystyki potwierdzen od zaladowania
  *   rpm   odczyt            -> biezace obroty CPU Fan
  *   min   odczyt            -> cache polecenia (-1 = start/auto, -2 = wynik nieznany)
@@ -21,6 +22,7 @@
 
 #include <crypto/sha2.h>
 #include <linux/ktime.h>
+#include <linux/workqueue.h>
 #include <linux/seq_file.h>
 #include <linux/mm.h>
 #include <linux/acpi.h>
@@ -74,6 +76,20 @@ static struct {
 	unsigned int last_polls;
 } timing;
 
+/* Protected by g.lock. Each module instance can latch only one fault. */
+static const unsigned int sample_ms[] = { 250, 1000, 5000 };
+static struct {
+	s64 started;
+	unsigned int next;
+	u8 op;
+	bool active, unloading;
+	char event[196];
+	char samples[ARRAY_SIZE(sample_ms)][196];
+} post;
+
+static void observe_fault(struct work_struct *work);
+static DECLARE_DELAYED_WORK(observation, observe_fault);
+
 static struct {
 	struct mutex lock;
 	acpi_handle aml, sio;
@@ -84,17 +100,17 @@ static struct {
 } g;
 
 /* Same order as the supervised 8755 trial. Both locks have finite waits. */
-static int lock_hw(void)
+static int lock_hw(u16 timeout)
 {
 	acpi_status st;
 
 	mutex_lock(&g.lock);
-	st = acpi_acquire_mutex(g.sio, NULL, AML_TIMEOUT);
+	st = acpi_acquire_mutex(g.sio, NULL, timeout);
 	if (ACPI_FAILURE(st)) {
 		mutex_unlock(&g.lock);
 		return -EBUSY;
 	}
-	st = acpi_acquire_mutex(g.aml, NULL, AML_TIMEOUT);
+	st = acpi_acquire_mutex(g.aml, NULL, timeout);
 	if (ACPI_FAILURE(st)) {
 		acpi_release_mutex(g.sio, NULL);
 		mutex_unlock(&g.lock);
@@ -189,6 +205,81 @@ static void sio_f7_write(u8 val)
 	local_irq_restore(f);
 }
 
+/* Targets are relative to the original submission. No lock is held
+ * between samples. A busy AML mutex skips this sample without a retry.
+ */
+static void queue_observation_locked(void)
+{
+	s64 remaining;
+
+	if (!post.active || post.unloading || post.next >= ARRAY_SIZE(sample_ms))
+		return;
+	remaining = (s64)sample_ms[post.next] * 1000 -
+		    div_s64(ktime_get_ns() - post.started, 1000);
+	if (!schedule_delayed_work(&observation,
+				   remaining > 0 ? usecs_to_jiffies(remaining) + 1 : 0)) {
+		post.active = false;
+		pr_err("postmortem scheduling failed, writes remain disabled\n");
+	}
+}
+
+static void observe_fault(struct work_struct *work)
+{
+	int ret = lock_hw(0);
+	unsigned int i;
+	s64 elapsed;
+	char *line;
+
+	if (ret)
+		mutex_lock(&g.lock);
+	if (post.unloading || !post.active || g.cur_min != MIN_UNKNOWN ||
+	    post.next >= ARRAY_SIZE(sample_ms))
+		goto out;
+
+	i = post.next++;
+	line = post.samples[i];
+	elapsed = div_s64(ktime_get_ns() - post.started, 1000);
+	if (ret || elapsed < (s64)sample_ms[i] * 1000 ||
+	    elapsed > (s64)sample_ms[i] * 1000 + 200000) {
+		scnprintf(line, sizeof(post.samples[i]),
+			  "target_ms=%u at_us=%lld skipped=%s",
+			  sample_ms[i], elapsed, ret ? "lock_busy" : "timing");
+	} else {
+		u8 db = hwm_r(REG_DOORBELL);
+
+		if (db && db != post.op) {
+			scnprintf(line, sizeof(post.samples[i]),
+				  "target_ms=%u at_us=%lld foreign_db=%#x stopped",
+				  sample_ms[i], elapsed, db);
+			post.active = false;
+		} else {
+			/* The accessors select and restore bank/index/LDN. Never
+			 * write F7, the command, the payload or the fan settings.
+			 */
+			u8 f7 = sio_f7_read();
+			u8 mode = hwm_r(REG_MODE);
+			u8 scale = hwm_r(REG_MAX);
+			u8 raw = hwm_r(REG_MIN);
+			u8 enabled = hwm_r(0x004) & 1;
+			u8 end = hwm_r(REG_DOORBELL);
+
+			if (end && end != post.op)
+				post.active = false;
+			scnprintf(line, sizeof(post.samples[i]),
+				  "target_ms=%u at_us=%lld db=%#x db_end=%#x f7=%#x raw=%u mode=%#x scale=%u enabled=%u%s",
+				  sample_ms[i], elapsed, db, end, f7, raw, mode,
+				  scale, enabled, post.active ? "" : " stopped");
+		}
+	}
+	pr_warn("postmortem %s\n", line);
+	queue_observation_locked();
+out:
+	if (ret)
+		mutex_unlock(&g.lock);
+	else
+		unlock_hw();
+}
+
 /* One submission. No retry, forced clear or payload reuse on uncertainty.
  * Times are observations on the OS clock, not a deadline imposed on SMM.
  */
@@ -262,8 +353,14 @@ static int smm_cmd_locked(u8 op, u16 count, const u8 *payload, unsigned int plen
 			usleep_range(1000, 1500);
 	}
 	timing.uncertain++;
-	pr_err("uncertain op=%#x value=%u prior=%d elapsed_us=%lld polls=%u doorbell=%#x f7_before=%#x pending_seen=%d\n",
-	       op, payload[0], g.cur_min, elapsed, polls, doorbell, f7, saw_pending);
+	post.started = started;
+	post.op = op;
+	post.active = !post.unloading && doorbell == op && elapsed >= LIMIT_US;
+	scnprintf(post.event, sizeof(post.event),
+		  "op=%#x value=%u prior=%d raw_before=%d elapsed_us=%lld polls=%u doorbell=%#x f7_before=%#x pending_seen=%d observe=%d",
+		  op, payload[0], g.cur_min, op == OP_MIN ? (int)previous_raw : -1,
+		  elapsed, polls, doorbell, f7, saw_pending, post.active);
+	pr_err("uncertain %s\n", post.event);
 	return -ETIMEDOUT;
 }
 
@@ -273,7 +370,7 @@ static int apply_setting(int minimum)
 	u8 payload = restore ? 1 : minimum;
 	int ret;
 
-	ret = lock_hw();
+	ret = lock_hw(AML_TIMEOUT);
 	if (ret)
 		return ret;
 
@@ -285,6 +382,7 @@ static int apply_setting(int minimum)
 			g.cur_min = minimum;
 		else if (ret == -ETIMEDOUT) {
 			g.cur_min = MIN_UNKNOWN;
+			queue_observation_locked();
 			pr_err("SMM completion unknown; control writes disabled for this module instance\n");
 		}
 	}
@@ -324,7 +422,7 @@ static const struct file_operations set_fops = {
 
 static int rpm_get(void *data, u64 *val)
 {
-	int ret = lock_hw();
+	int ret = lock_hw(AML_TIMEOUT);
 
 	if (ret)
 		return ret;
@@ -353,6 +451,20 @@ static int timing_show(struct seq_file *seq, void *unused)
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(timing);
+
+/* The debugfs reader never triggers new hardware I/O. */
+static int postmortem_show(struct seq_file *seq, void *unused)
+{
+	unsigned int i;
+
+	mutex_lock(&g.lock);
+	seq_printf(seq, "%s\n", post.event[0] ? post.event : "no_fault");
+	for (i = 0; i < post.next; i++)
+		seq_printf(seq, "%s\n", post.samples[i]);
+	mutex_unlock(&g.lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(postmortem);
 
 static int qualify_dsdt(void)
 {
@@ -440,6 +552,7 @@ static int __init hp_smm_fan_init(void)
 	if (IS_ERR_OR_NULL(debugfs_create_file("min", 0444, g.dir, NULL, &min_fops)) ||
 	    IS_ERR_OR_NULL(debugfs_create_file("rpm", 0444, g.dir, NULL, &rpm_fops)) ||
 	    IS_ERR_OR_NULL(debugfs_create_file("timing", 0400, g.dir, NULL, &timing_fops)) ||
+	    IS_ERR_OR_NULL(debugfs_create_file("postmortem", 0400, g.dir, NULL, &postmortem_fops)) ||
 	    IS_ERR_OR_NULL(debugfs_create_file("set", 0200, g.dir, NULL, &set_fops))) {
 		debugfs_remove_recursive(g.dir);
 		acpi_os_unmap_memory(g.hpsf, HPSF_LEN);
@@ -448,7 +561,7 @@ static int __init hp_smm_fan_init(void)
 		return -ENOMEM;
 	}
 
-	pr_info("1.2 ready, ABI 2, single submission, observation limit %u us\n", LIMIT_US);
+	pr_info("1.3 ready, ABI 2, single submission, observation limit %u us\n", LIMIT_US);
 	return 0;
 }
 module_init(hp_smm_fan_init);
@@ -456,6 +569,10 @@ module_init(hp_smm_fan_init);
 static void __exit hp_smm_fan_exit(void)
 {
 	debugfs_remove_recursive(g.dir);
+	mutex_lock(&g.lock);
+	post.unloading = true;
+	mutex_unlock(&g.lock);
+	cancel_delayed_work_sync(&observation);
 	if (g.cur_min >= 0 && apply_setting(MIN_AUTO))
 		pr_err("restore request failed during unload\n");
 	if (g.cur_min == MIN_UNKNOWN)
@@ -470,5 +587,5 @@ static void __exit hp_smm_fan_exit(void)
 module_exit(hp_smm_fan_exit);
 
 MODULE_DESCRIPTION("HP Z2 Mini G5 - zywe sterowanie min obrotow CPU przez uchwyt SMM");
-MODULE_VERSION("1.2");
+MODULE_VERSION("1.3");
 MODULE_LICENSE("GPL");

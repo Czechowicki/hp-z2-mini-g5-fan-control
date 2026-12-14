@@ -99,12 +99,22 @@ def write_set(value):
 
 
 class FloorPolicy:
-    """Raise immediately. Require a sustained decrease before lowering."""
+    """Debounce only a one-point rise below 55 C and up to 30 percent."""
     def __init__(self, step):
         self.step = step
         self.cool_since = None
+        self.small_since = None
 
-    def due(self, applied, want, now):
+    def due(self, applied, want, now, temp=None):
+        small = (applied is not None and want == applied + 1 and want <= 30
+                 and temp is not None and temp < 55.0)
+        if small:
+            self.cool_since = None
+            if self.small_since is None:
+                self.small_since = now
+            if now - self.small_since < 6.0:
+                return False
+        self.small_since = None
         if applied is None or want > applied:
             self.cool_since = None
             return True
@@ -194,6 +204,7 @@ def main():
                 new = load_curve(args.config)
                 if new:
                     curve = new
+                    policy = FloorPolicy(args.step)
                     print(f"wczytano nowa krzywa: {curve}", flush=True)
                 elif m is not None:
                     print("plik krzywej nieprawidlowy - zostaje poprzednia", file=sys.stderr, flush=True)
@@ -207,7 +218,7 @@ def main():
             want = curve_percent(temp, curve)
             if stopping:
                 break
-            if policy.due(applied, want, time.monotonic()):
+            if policy.due(applied, want, time.monotonic(), temp):
                 can_restore = False  # Until this write has a known result.
                 started = time.monotonic()
                 try:

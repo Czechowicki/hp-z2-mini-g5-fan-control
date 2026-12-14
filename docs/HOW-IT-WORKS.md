@@ -113,6 +113,32 @@ does not clear a pending request or send AUTO on unload in that state.
 After an acknowledged minimum, an orderly shutdown requests AUTO.
 Acknowledgement alone cannot establish full restoration or actual RPM.
 
+## After a timeout
+
+The `postmortem` debugfs file starts with `no_fault`. An uncertain outcome
+replaces that line with the request and its last observation. When the
+submitted opcode is still visible at the timeout, `observe=1` indicates
+that the request qualifies for follow-up. The driver returns the error
+without waiting for the follow-up work. A worker targets 250, 1,000 and
+5,000 ms from the original submission. Module unload cancels pending work.
+
+| Field | Interpretation |
+|---|---|
+| `target_ms`, `at_us` | Scheduled offset and actual sample start, in different units. |
+| `db`, `db_end` | Doorbell before and after the channel reads. A change during sampling makes the values harder to correlate. |
+| `f7` | Trigger register at the sample instant. It cannot establish whether an earlier edge caused an SMI. |
+| `raw_before`, `raw` | Raw minimum before the command and at the sample. AUTO has no baseline and uses -1. |
+| `mode`, `scale`, `enabled` | CPU channel settings needed to interpret the raw value. |
+| `skipped` | A busy ACPI mutex or a sample outside the window from the target to 200 ms later. |
+| `stopped` | A different nonzero opcode ended observation. |
+
+The worker releases locks between observations. Register access temporarily
+selects and restores the bank, index and logical device. The worker leaves
+the trigger, doorbell, command payload and fan settings untouched. Reading
+the debugfs file performs no additional hardware I/O. Samples are snapshots.
+A later clear or matching raw value cannot prove that the request completed
+or that fan speed changed. The write lockout remains in force.
+
 ## Verifying on your own machine
 
 The `tools/` modules reproduce the path in isolation so you can confirm the
@@ -129,6 +155,6 @@ All of them carry the same DMI guard and refuse to load on other boards.
 
 - Addresses here (`0xC3EF9000`, `0xfc0`, `0x504`, the `0xf7` bit, the mutex path)
   are specific to board 8755 / BIOS S50. On another board or a very different BIOS
-  the DSDT names and the SMM region address can differ. The 1.2 module and installer check
+  the DSDT names and the SMM region address can differ. The 1.3 module and installer check
   the product, board, BIOS version and DSDT digest.
 - This is unofficial and unsupported by HP. Use at your own risk.
