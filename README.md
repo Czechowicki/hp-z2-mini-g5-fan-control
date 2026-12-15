@@ -5,11 +5,11 @@ The daemon reads the CPU package temperature and asks HP firmware to change the
 minimum fan speed. Firmware can raise the fan above that minimum. Your curve
 lives in `/etc/hp-fan.conf`.
 
-## Version 1.3 (ABI 2)
+## Version 1.4 (ABI 2)
 
 This experimental driver targets **HP 8755**, BIOS **S50 Ver. 01.04.20**
 and the matching DSDT. The DKMS package targets x86-64 Ubuntu
-`6.8.0-N-generic` kernels with **N >= 155**. Only 155 has been tested with 1.3.
+`6.8.0-N-generic` kernels with **N >= 155**. Only 155 has been tested with 1.4.
 
 - The driver reserves the Super I/O ports and takes both ACPI mutexes before
   accessing the controller. It submits each command once.
@@ -25,12 +25,12 @@ and the matching DSDT. The DKMS package targets x86-64 Ubuntu
   The service suppresses automatic restarts for this exit code. The module
   blocks further commands when completion is uncertain.
 
-**Hardware status.** Version 1.2 experienced a timeout with the submitted
-command still visible after 100 ms. Version 1.3 adds diagnostics for that case.
-On Ubuntu 24.04 with kernel `6.8.0-155-generic`, the first five submissions
-after boot showed no late matches or uncertain outcomes. The longest observed
-interval was 1,374 µs. The new timeout path has only been exercised offline.
-The cause of earlier timeouts and long-term stability remain open questions.
+**Hardware status.** Versions 1.2 and 1.3 experienced timeouts. Version 1.4
+adds diagnostics and keeps the same fan policy and timeout handling. On one
+HP 8755 running Ubuntu 24.04 with kernel `6.8.0-155-generic`, the first 2,817
+submissions had no late matches or uncertain outcomes. The longest observed
+interval was 2,565 µs. Both new counters stayed at zero. This observation
+does not establish the cause of the timeouts or long-term reliability.
 
 ## Earlier DKMS migration for the kernel-specific ABI 2 bundle
 
@@ -46,7 +46,7 @@ It does not reload the running module or restart the fan service during staging.
 
 The [migration instructions](docs/DKMS-MIGRATION.md) apply only to that
 earlier 147-to-149 upgrade. The archived bundle installs 1.1.1. Keep its tools
-for recovery. This repository does not include a 1.3 upgrade for bundle-managed
+for recovery. This repository does not include a 1.4 upgrade for bundle-managed
 installations.
 
 ## Install from source on Ubuntu
@@ -63,13 +63,13 @@ cd hp-z2-mini-g5-fan-control
 sudo ./install.sh
 ```
 
-The installer stages DKMS **1.3** for the running kernel, checks which module is
+The installer stages DKMS **1.4** for the running kernel, checks which module is
 selected on disk, refreshes its initramfs when present, and enables `hp-fan.service`.
 It keeps the existing curve and earlier DKMS sources. Schedule a reboot into the
 staged kernel after the installer reports success. From the new boot, check:
 
 ```bash
-cat /sys/module/hp_smm_fan/version              # expected: 1.3
+cat /sys/module/hp_smm_fan/version              # expected: 1.4
 sudo cat /sys/kernel/debug/hp_smm_fan/timing
 sudo cat /sys/kernel/debug/hp_smm_fan/postmortem  # expected: no_fault
 sudo cat /sys/kernel/debug/hp_smm_fan/control_abi  # expected: 2
@@ -83,6 +83,12 @@ ambiguous outcomes. `last_us` and `max_us` measure elapsed time to the last
 doorbell observation for the latest and slowest commands. `polls` is the
 poll count for the latest command. Scheduling delays can affect these times.
 
+Version 1.4 adds two counters to `timing`. `c50_low` counts submissions where
+bit 7 of C50 was clear before submission. `preclear_high` counts submissions
+where bit 7 of F7 was still set just before the driver cleared it. The extra
+port read can extend the pulse. These observations never trigger a retry or
+a change to the fan curve. See [the timing fields](docs/HOW-IT-WORKS.md#timing-fields).
+
 The `min` file holds the cached minimum request. Read the tachometer separately
 to check actual fan speed. A value of `-1` means initial state or acknowledged
 AUTO. **If `min=-2` or `uncertain>0`, stop issuing commands.** Preserve kernel
@@ -94,7 +100,7 @@ If a timeout occurs and conditions permit, wait at least six seconds and
 collect the cached samples and kernel log before shutting down.
 
 ```bash
-sudo cat /sys/kernel/debug/hp_smm_fan/postmortem
+sudo cat /sys/kernel/debug/hp_smm_fan/{min,timing,postmortem}
 sudo journalctl -k -b --no-pager --grep='hp_smm_fan'
 ```
 
@@ -168,8 +174,9 @@ echo auto | sudo tee /sys/kernel/debug/hp_smm_fan/set   # back to firmware AUTO
 The module acquires the `SIOM` and `HHHM` ACPI mutexes,
 writes a small command buffer into the HP SMM command region,
 rings the hardware-monitor doorbell register, and pulses the Super-I/O event bit
-that raises the SMI. The SMM handler — which, unlike the OS, is allowed to lift
-the hardware-monitor write-lock — applies the requested fan minimum. The driver uses this transaction to request a fan minimum while Linux is running.
+to request SMM handling. The firmware handler can lift the hardware-monitor
+write lock and apply the requested fan minimum. The driver cannot directly
+observe handler entry.
 Full details, register map and safety reasoning in
 [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md).
 

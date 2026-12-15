@@ -62,6 +62,8 @@
 #define SIO_MUTEX       "\\_SB.PCI0.LPCB.SIO1.SIOM"
 #define NORMAL_US       30000
 #define LIMIT_US        100000
+#define REG_C40         0xc40
+#define REG_C50         0xc50
 #define REG_MODE        0x358
 #define REG_MIN         0x3d8
 #define REG_MAX         0x3c8
@@ -72,6 +74,9 @@ static u32 control_abi = 2;
 
 static struct {
 	u64 submitted, late, uncertain;
+	u64 c50_low, preclear_high;
+	u8 last_c50, last_preclear;
+	s64 last_first_us;
 	s64 last_us, max_us;
 	unsigned int last_polls;
 } timing;
@@ -83,8 +88,8 @@ static struct {
 	unsigned int next;
 	u8 op;
 	bool active, unloading;
-	char event[196];
-	char samples[ARRAY_SIZE(sample_ms)][196];
+	char event[320];
+	char samples[ARRAY_SIZE(sample_ms)][256];
 } post;
 
 static void observe_fault(struct work_struct *work);
@@ -184,7 +189,7 @@ static u8 sio_f7_read(void)
 	return v;
 }
 
-static void sio_f7_write(u8 val)
+static void sio_f7_write(u8 val, u8 *observed)
 {
 	unsigned long f;
 	u8 idx, ldn;
@@ -196,6 +201,11 @@ static void sio_f7_write(u8 val)
 	if (ldn != SIO_HWM_LDN)
 		outb(SIO_HWM_LDN, SIO_DATA);
 	outb(SIO_F7, SIO_IDX);
+	/* On the falling write only, sample the already selected byte.
+	 * The result never determines what we write or whether we retry.
+	 */
+	if (observed)
+		*observed = inb(SIO_DATA);
 	outb(val, SIO_DATA);
 	if (ldn != SIO_HWM_LDN) {
 		outb(SIO_LDN_REG, SIO_IDX);
@@ -261,14 +271,16 @@ static void observe_fault(struct work_struct *work)
 			u8 scale = hwm_r(REG_MAX);
 			u8 raw = hwm_r(REG_MIN);
 			u8 enabled = hwm_r(0x004) & 1;
+			u8 c40 = hwm_r(REG_C40);
+			u8 c50 = hwm_r(REG_C50);
 			u8 end = hwm_r(REG_DOORBELL);
 
 			if (end && end != post.op)
 				post.active = false;
 			scnprintf(line, sizeof(post.samples[i]),
-				  "target_ms=%u at_us=%lld db=%#x db_end=%#x f7=%#x raw=%u mode=%#x scale=%u enabled=%u%s",
+				  "target_ms=%u at_us=%lld db=%#x db_end=%#x f7=%#x raw=%u mode=%#x scale=%u enabled=%u c40=%#x c50=%#x%s",
 				  sample_ms[i], elapsed, db, end, f7, raw, mode,
-				  scale, enabled, post.active ? "" : " stopped");
+				  scale, enabled, c40, c50, post.active ? "" : " stopped");
 		}
 	}
 	pr_warn("postmortem %s\n", line);
@@ -285,13 +297,15 @@ out:
  */
 static int smm_cmd_locked(u8 op, u16 count, const u8 *payload, unsigned int plen)
 {
-	u8 f7, doorbell, previous_raw = 0xff;
+	u8 f7, doorbell, previous_raw = 0xff, c50, preclear;
 	unsigned int i, polls = 0;
 	s64 elapsed, started;
 	bool saw_pending = false;
 
 	if (op == OP_MIN)
 		previous_raw = hwm_r(REG_MIN);
+	/* C50 is telemetry only. C40 is sampled only by the fault worker. */
+	c50 = hwm_r(REG_C50);
 	if (hwm_r(REG_DOORBELL))
 		return -EBUSY;
 	f7 = sio_f7_read();
@@ -307,14 +321,23 @@ static int smm_cmd_locked(u8 op, u16 count, const u8 *payload, unsigned int plen
 	started = ktime_get_ns();
 	timing.submitted++;
 	doorbell_w(op);
-	sio_f7_write(f7 | 0x80);
+	sio_f7_write(f7 | 0x80, NULL);
 	udelay(50);
-	sio_f7_write(f7 & ~0x80);
+	sio_f7_write(f7 & ~0x80, &preclear);
 
 	for (;;) {
 		doorbell = hwm_r(REG_DOORBELL);
 		polls++;
 		elapsed = div_s64(ktime_get_ns() - started, 1000);
+		if (polls == 1) {
+			timing.last_first_us = elapsed;
+			timing.last_c50 = c50;
+			timing.last_preclear = preclear;
+			if (!(c50 & 0x80))
+				timing.c50_low++;
+			if (preclear & 0x80)
+				timing.preclear_high++;
+		}
 		timing.last_us = elapsed;
 		timing.last_polls = polls;
 		if (elapsed > timing.max_us)
@@ -357,9 +380,10 @@ static int smm_cmd_locked(u8 op, u16 count, const u8 *payload, unsigned int plen
 	post.op = op;
 	post.active = !post.unloading && doorbell == op && elapsed >= LIMIT_US;
 	scnprintf(post.event, sizeof(post.event),
-		  "op=%#x value=%u prior=%d raw_before=%d elapsed_us=%lld polls=%u doorbell=%#x f7_before=%#x pending_seen=%d observe=%d",
+		  "op=%#x value=%u prior=%d raw_before=%d elapsed_us=%lld polls=%u doorbell=%#x f7_before=%#x pending_seen=%d observe=%d c50_before=%#x f7_preclear=%#x first_us=%lld",
 		  op, payload[0], g.cur_min, op == OP_MIN ? (int)previous_raw : -1,
-		  elapsed, polls, doorbell, f7, saw_pending, post.active);
+		  elapsed, polls, doorbell, f7, saw_pending, post.active,
+		  c50, preclear, timing.last_first_us);
 	pr_err("uncertain %s\n", post.event);
 	return -ETIMEDOUT;
 }
@@ -444,9 +468,11 @@ DEFINE_DEBUGFS_ATTRIBUTE(min_fops, min_get, NULL, "%lld\n");
 static int timing_show(struct seq_file *seq, void *unused)
 {
 	mutex_lock(&g.lock);
-	seq_printf(seq, "submitted=%llu late_matched=%llu uncertain=%llu last_us=%lld max_us=%lld polls=%u\n",
+	seq_printf(seq, "submitted=%llu late_matched=%llu uncertain=%llu last_us=%lld max_us=%lld polls=%u "
+		   "c50_low=%llu preclear_high=%llu c50_before=%#x f7_preclear=%#x first_us=%lld\n",
 		   timing.submitted, timing.late, timing.uncertain, timing.last_us,
-		   timing.max_us, timing.last_polls);
+		   timing.max_us, timing.last_polls, timing.c50_low, timing.preclear_high,
+		   timing.last_c50, timing.last_preclear, timing.last_first_us);
 	mutex_unlock(&g.lock);
 	return 0;
 }
@@ -561,7 +587,7 @@ static int __init hp_smm_fan_init(void)
 		return -ENOMEM;
 	}
 
-	pr_info("1.3 ready, ABI 2, single submission, observation limit %u us\n", LIMIT_US);
+	pr_info("1.4 ready, ABI 2, single submission, observation limit %u us\n", LIMIT_US);
 	return 0;
 }
 module_init(hp_smm_fan_init);
@@ -587,5 +613,5 @@ static void __exit hp_smm_fan_exit(void)
 module_exit(hp_smm_fan_exit);
 
 MODULE_DESCRIPTION("HP Z2 Mini G5 - zywe sterowanie min obrotow CPU przez uchwyt SMM");
-MODULE_VERSION("1.3");
+MODULE_VERSION("1.4");
 MODULE_LICENSE("GPL");

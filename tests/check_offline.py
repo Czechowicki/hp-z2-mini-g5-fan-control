@@ -12,6 +12,9 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+if not __debug__:
+    raise SystemExit("Assertions required")
+
 source = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("fan_daemon", source / "fan-daemon.py")
 daemon = importlib.util.module_from_spec(spec)
@@ -21,9 +24,9 @@ spec.loader.exec_module(daemon)
 def kernel_check(temp):
     driver = (source / "hp_smm_fan.c").read_text()
     functions = []
-    for name in ("lock_hw", "unlock_hw", "queue_observation_locked",
+    for name in ("lock_hw", "unlock_hw", "sio_f7_read", "sio_f7_write", "queue_observation_locked",
                  "observe_fault", "smm_cmd_locked", "apply_setting", "hp_smm_fan_exit"):
-        start = re.search(r"^static (?:int |void |void __exit )" + name + r"\([^;\n]*\)\n\{", driver, re.M)
+        start = re.search(r"^static (?:int |u8 |void |void __exit )" + name + r"\([^;\n]*\)\n\{", driver, re.M)
         end = driver.index("\n}", start.start())
         functions.append(driver[start.start():end+2])
     stubs = """
@@ -55,7 +58,18 @@ typedef unsigned short u16;
 #define LIMIT_US 100000
 typedef long long s64;
 static s64 clock_us, ready_us, jump;
-static struct { s64 submitted, late, uncertain, last_us, max_us, last_polls; } timing;
+typedef unsigned long long u64;
+#define REG_C40 0xc40
+#define REG_C50 0xc50
+#define SIO_IDX 0x2e
+#define SIO_DATA 0x2f
+#define SIO_LDN_REG 7
+#define SIO_HWM_LDN 8
+#define SIO_F7 0xf7
+#define local_irq_save(f) ((f)=1)
+#define local_irq_restore(f) assert((f)==1)
+static int c50=0xc0, c40=0, early_clear, idx_=0xa5, ldn_=3, high, low, f7reads;
+
 static int mismatch, triggered, foreign, same, fail_second, depth, raw_override=-1;
 #define ktime_get_ns() (clock_us*1000)
 #define div_s64(a,b) ((a)/(b))
@@ -73,6 +87,8 @@ static void writew(u16 v, u8 *p) { assert(locked && !in_sample); ++writes; *p=v;
 static u8 hwm_r(int r) {
     assert(locked);
     ++reads; if (r==REG_MODE) return 0x54;
+    if (r==REG_C40) { assert(in_sample); return c40; }
+    if (r==REG_C50) return c50;
     if (r==REG_MAX) return 120;
     if (r==REG_MIN && raw_override>=0) return raw_override;
     if (r==REG_MIN) return !same && clock_us==0 ? 60 : (mismatch ? 71 : 72);
@@ -83,8 +99,32 @@ static u8 hwm_r(int r) {
     return doorbell;
 }
 static void doorbell_w(u8 op) { assert(locked && !in_sample); ++submissions; doorbell=op; }
-static u8 sio_f7_read(void) { assert(locked); ++reads; return triggered; }
-static void sio_f7_write(u8 v) { assert(locked && !in_sample); ++writes; if (v==0 && acknowledge) doorbell=0; }
+static u8 inb(int port) {
+    assert(locked);
+    if (port==SIO_IDX) return idx_;
+    assert(port==SIO_DATA);
+    if (idx_==SIO_LDN_REG) return ldn_;
+    assert(idx_==SIO_F7 && ldn_==8);
+    ++reads; ++f7reads;
+    return triggered;
+}
+static void outb(u8 v,int port) {
+    assert(locked);
+    if (port==SIO_IDX) { idx_=v; return; }
+    assert(port==SIO_DATA);
+    if (idx_==SIO_LDN_REG) { ldn_=v; return; }
+    assert(!in_sample && idx_==SIO_F7 && ldn_==8);
+    ++writes;
+    assert((triggered & 127)==(v & 127));
+    triggered=v;
+    if (v&128) {
+        assert(high==low); high++;
+        if (early_clear) triggered&=127;
+    } else {
+        assert(high==low+1); low++;
+        if (acknowledge) doorbell=0;
+    }
+}
 typedef int acpi_status;
 #define AML_TIMEOUT 1000
 #define ACPI_FAILURE(s) ((s)!=0)
@@ -102,6 +142,8 @@ static void acpi_release_mutex(int id, void *name) {
 """
     post_start = driver.index("static const unsigned int sample_ms")
     post_end = driver.index("static void observe_fault(", post_start)
+    timing_end = driver.index("} timing;") + len("} timing;")
+    stubs += driver[driver.rindex("static struct {",0,timing_end):timing_end] + "\n"
     stubs += driver[post_start:post_end]
     stubs += """
 #include <stdio.h>
@@ -137,9 +179,13 @@ static void reset_post(void) {
 }
 
 int main(void) {
-    acknowledge=1;
+    acknowledge=1; early_clear=1;
     assert(apply_setting(60)==0 && submissions==1 && g.cur_min==60);
     assert(payload[HPSF_PAYLOAD]==60);
+    assert(high==1 && low==1 && f7reads==2 && idx_==0xa5 && ldn_==3);
+    assert(timing.last_first_us==50 && timing.last_preclear==0 && timing.last_c50==0xc0);
+    assert(!timing.c50_low && !timing.preclear_high);
+    early_clear=0;
     busy=1;
     assert(apply_setting(50)==-EBUSY && submissions==1 && g.cur_min==60);
     busy=0; fail_second=1;
@@ -224,8 +270,42 @@ int main(void) {
         assert(!queued && submissions==14+changed);
         reset_post();
     }
+    /* Simulate a 30% to 20% timeout with independent C50 and F7 states.
+       Each case is a fresh instance, never retry the latched transaction. */
+    for (int i=0; i<4; ++i) {
+        g.cur_min=30; raw_override=36; triggered=1; early_clear=i&1;
+        c50=(i&2)?0x40:0xc0; c40=i&1?128:0;
+        ldn_=i&1?8:3;
+        u64 n50=timing.c50_low, nhigh=timing.preclear_high;
+        int r=f7reads;
+        assert(apply_setting(20)==-ETIMEDOUT && queued && submissions==16+i);
+        assert(f7reads==r+2 && triggered==1 && high==submissions && low==submissions);
+        assert(timing.c50_low==n50+((i&2)?1:0));
+        assert(timing.preclear_high==nhigh+!early_clear);
+        assert(timing.last_c50==c50 && timing.last_preclear==(early_clear?1:129));
+        assert(strstr(post.event,"op=0x9 value=20 prior=30 raw_before=36"));
+        assert(strstr(post.event,early_clear?"f7_preclear=0x1 first_us=50":"f7_preclear=0x81 first_us=50"));
+        assert(strstr(post.event,i&2?"c50_before=0x40":"c50_before=0xc0"));
+        sample(255000); sample(1010000); sample(5050000);
+        for (int j=0; j<3; ++j) {
+            assert(strstr(post.samples[j],"db=0x9 db_end=0x9 f7=0x1 raw=36 mode=0x54 scale=120 enabled=1"));
+            assert(strstr(post.samples[j],i&2?"c50=0x40":"c50=0xc0"));
+            assert(strstr(post.samples[j],i&1?"c40=0x80":"c40=0 "));
+        }
+        assert(!queued && idx_==0xa5 && ldn_==(i&1?8:3));
+        assert(apply_setting(20)==-EUCLEAN && apply_setting(MIN_AUTO)==-EUCLEAN);
+        assert(submissions==16+i && g.cur_min==MIN_UNKNOWN && doorbell==9);
+        reset_post();
+    }
+    /* The two new observations are independent of acceptance of an early ACK. */
+    acknowledge=1; early_clear=0; c50=0x40; raw_override=36;
+    u64 previous_low=timing.c50_low, previous_high=timing.preclear_high;
+    assert(apply_setting(20)==0 && submissions==20 && g.cur_min==20);
+    assert(timing.c50_low==previous_low+1 && timing.preclear_high==previous_high+1);
+    assert(timing.last_preclear==128 && timing.last_c50==64);
+    acknowledge=0;
     hp_smm_fan_exit(); /* Timeout issuing AUTO during unload must never queue work. */
-    assert(submissions==16 && !queued && !locked && g.cur_min==MIN_UNKNOWN);
+    assert(submissions==21 && high==21 && low==21 && !queued && !locked && g.cur_min==MIN_UNKNOWN);
     return 0;
 }
 """
@@ -265,7 +345,8 @@ def daemon_case(temp, temps, *, curve="50 50\n60 60\n", fail=None, stop_after=No
 with tempfile.TemporaryDirectory() as d:
     temp = Path(d)
     kernel_check(temp)
-    (temp / "timing").write_text("submitted=1 uncertain=1 last_us=100100 polls=120")
+    (temp / "timing").write_text("submitted=1 uncertain=1 last_us=100100 polls=120 "
+                                 "c50_low=0 preclear_high=1 c50_before=0xc0 f7_preclear=0x81 first_us=80")
     with patch.object(daemon, "SET", str(temp / "set")), patch.object(daemon.time, "monotonic", return_value=2):
         for err in (errno.ETIMEDOUT, errno.EBUSY):
             with contextlib.redirect_stderr(io.StringIO()) as log:
@@ -308,4 +389,4 @@ with tempfile.TemporaryDirectory() as d:
         conf=temp/"invalid"
         conf.write_text(text)
         assert daemon.load_curve(conf) is None
-print("PASS: RAM-backed SMM transactions, timeout latch, late/foreign responses, delayed observation, unload and curve")
+print("PASS: RAM-backed SMM transactions, F7 and C50 telemetry, timeout latch, late/foreign responses, delayed observation, unload and curve")

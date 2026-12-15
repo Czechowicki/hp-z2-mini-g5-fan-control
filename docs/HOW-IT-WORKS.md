@@ -65,12 +65,11 @@ CPU fan is channel `0`. Tachometer for channel 0 is read at register `0x504`.
 
 ### 3. The SMI trigger (Super-I/O LDN8, register `0xf7` bit 7)
 
-Writing the doorbell **alone does not run the handler** — nothing happens until
-an SMI is raised. The trigger is an edge on bit 7 of register `0xf7` in Super-I/O
-logical device 8 (the hardware-monitor LDN), reached through the classic
-`0x2e`/`0x2f` index/data pair. Setting the bit, a short delay, then clearing it
-raises the eSPI SMI that invokes the handler. (This was the key missing step: the
-first attempts wrote only the doorbell and got no acknowledgement.)
+Early tests on the reviewed board saw no acknowledgement with the doorbell
+alone. The working sequence also pulses bit 7 of register `0xf7` in Super I/O
+logical device 8, reached through the `0x2e`/`0x2f` index/data pair. The exact
+hardware route to SMM and the delivery of any individual request remain
+unverified.
 
 ### Serialization
 
@@ -84,11 +83,14 @@ exclusive access against firmware.
 
 ## The transaction
 
-1. For a minimum request, sample the CPU channel's raw minimum. Require an
-   idle doorbell and a low trigger bit before writing the shared buffer.
+1. For a minimum request, sample the CPU channel's raw minimum. For both
+   operations, read C50 and require an idle doorbell and a low trigger bit
+   before writing the shared buffer. The C50 value is diagnostic only.
 2. Write the byte count at `HPSF+0x26` and the payload at `HPSF+0x28`.
 3. Start the monotonic timer and write the operation code to doorbell `0xfc0`.
-4. Pulse Super I/O `LDN8/0xf7` bit 7 high for a nominal 50 µs, then clear it.
+4. Set bit 7 of Super I/O `LDN8/0xf7`, wait a nominal 50 µs, read F7 and
+   clear bit 7 using the original register value. The extra read can extend
+   the pulse if the bit is still high.
 5. Poll for completion without resubmitting the command. The waiting thread
    sleeps between polls.
 
@@ -113,10 +115,31 @@ does not clear a pending request or send AUTO on unload in that state.
 After an acknowledged minimum, an orderly shutdown requests AUTO.
 Acknowledgement alone cannot establish full restoration or actual RPM.
 
+## Timing fields
+
+The SMM handler checks bit 7 of both C40 and C50 before reading the doorbell.
+Its acknowledgement path clears the doorbell and can clear F7 bit 7. The
+driver samples the registers at different times. It cannot determine which
+code cleared a bit or what the handler saw.
+
+| Field in `timing` | Meaning |
+|---|---|
+| `c50_before` | C50 byte before the latest submission. |
+| `f7_preclear` | F7 byte immediately before the driver's falling write. |
+| `first_us` | Time from the start of submission to the first doorbell poll, including the pulse and any scheduling delay. |
+| `c50_low` | Submissions with bit 7 clear in `c50_before`. |
+| `preclear_high` | Submissions with bit 7 set in `f7_preclear`. |
+
+When `submitted=0`, there is no latest sample. Both counters include minimum
+and AUTO requests, including uncertain outcomes. Compare the counts with
+`submitted` during normal operation and after a fault. Neither counter is
+an error count. The driver never writes C40 or C50.
+
 ## After a timeout
 
 The `postmortem` debugfs file starts with `no_fault`. An uncertain outcome
-replaces that line with the request and its last observation. When the
+replaces that line with the request, its last observation and the values of
+`c50_before`, `f7_preclear` and `first_us` for that submission. When the
 submitted opcode is still visible at the timeout, `observe=1` indicates
 that the request qualifies for follow-up. The driver returns the error
 without waiting for the follow-up work. A worker targets 250, 1,000 and
@@ -127,6 +150,7 @@ without waiting for the follow-up work. A worker targets 250, 1,000 and
 | `target_ms`, `at_us` | Scheduled offset and actual sample start, in different units. |
 | `db`, `db_end` | Doorbell before and after the channel reads. A change during sampling makes the values harder to correlate. |
 | `f7` | Trigger register at the sample instant. It cannot establish whether an earlier edge caused an SMI. |
+| `c40`, `c50` | Delayed register samples. These cannot reconstruct the values at handler entry. |
 | `raw_before`, `raw` | Raw minimum before the command and at the sample. AUTO has no baseline and uses -1. |
 | `mode`, `scale`, `enabled` | CPU channel settings needed to interpret the raw value. |
 | `skipped` | A busy ACPI mutex or a sample outside the window from the target to 200 ms later. |
@@ -155,6 +179,6 @@ All of them carry the same DMI guard and refuse to load on other boards.
 
 - Addresses here (`0xC3EF9000`, `0xfc0`, `0x504`, the `0xf7` bit, the mutex path)
   are specific to board 8755 / BIOS S50. On another board or a very different BIOS
-  the DSDT names and the SMM region address can differ. The 1.3 module and installer check
+  the DSDT names and the SMM region address can differ. The 1.4 module and installer check
   the product, board, BIOS version and DSDT digest.
 - This is unofficial and unsupported by HP. Use at your own risk.
